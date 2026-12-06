@@ -2,6 +2,8 @@ import type { Request, Response, NextFunction } from 'express'
 import { query } from '../utils/db'
 import { asyncHandler } from './asyncHandler'
 import { LEVEL } from '../utils/accessLevels'
+import { projectAccess } from '../services/projects.service'
+import { forbidden } from '../utils/errors'
 
 /**
  * Cross-cluster admin writes.
@@ -33,6 +35,15 @@ export const actAsFamily = asyncHandler(async (req: Request, _res: Response, nex
   // Cross-cluster writes require Admin (level 3) or Owner (4) in that community.
   if (row && row.level >= LEVEL.ADMIN) {
     req.user.familyId = target
+  } else {
+    // Public project tree (families.kind = 'project'): its owner, maintainers
+    // and approved contributors write into it. Never matches a private or
+    // community family, so those keep the fall-through behaviour above.
+    const project = await projectAccess(target, req.user.userId)
+    if (project.canEdit) req.user.familyId = target
+    // Refuse rather than silently writing into the requester's OWN tree when
+    // they act on a project they can't edit (e.g. a just-removed contributor).
+    else if (project.isProject) throw forbidden('You need to be a contributor to edit this tree')
   }
   next()
 })

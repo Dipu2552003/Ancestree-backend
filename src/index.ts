@@ -23,6 +23,7 @@ import historyRoutes       from './routes/history.routes'
 import communityRoutes     from './routes/community.routes'
 import familyRoutes        from './routes/family.routes'
 import photosRoutes        from './routes/photos.routes'
+import projectsRoutes      from './routes/projects.routes'
 
 dotenv.config()
 
@@ -93,6 +94,7 @@ app.use('/api/family',        historyRoutes)
 app.use('/api/community',     communityRoutes)
 app.use('/api/family',        familyRoutes)
 app.use('/api/photos',        photosRoutes)
+app.use('/api/projects',      projectsRoutes)
 
 // Global error handler. Recognises:
 //   • ZodError     → 400 with the first issue's message

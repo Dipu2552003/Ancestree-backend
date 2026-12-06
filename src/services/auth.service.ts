@@ -19,7 +19,7 @@ function buildNamePrefix(displayName: string): string {
   return lastName.toUpperCase().replace(/[^A-Z]/g, '').slice(0, 6).padEnd(3, 'X')
 }
 
-async function uniquePrefix(base: string): Promise<string> {
+export async function uniquePrefix(base: string): Promise<string> {
   const { rowCount } = await query('SELECT id FROM families WHERE name_prefix = $1', [base])
   if (!rowCount) return base
   const suffix = Math.floor(Math.random() * 900 + 100)

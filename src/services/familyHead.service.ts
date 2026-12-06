@@ -251,18 +251,21 @@ export async function recomputeFamilyHead(familyId: string): Promise<void> {
   const familyName = firstName ? `${firstName} Family` : 'Family'
 
   // Skip the write (and the audit noise) when nothing would change.
-  const { rows: [current] } = await query<{ head_person_id: string | null; name: string }>(
-    `SELECT head_person_id, name FROM families WHERE id = $1`,
+  const { rows: [current] } = await query<{ head_person_id: string | null; name: string; kind: string }>(
+    `SELECT head_person_id, name, kind FROM families WHERE id = $1`,
     [familyId],
   )
-  if (current && current.head_person_id === head.id && current.name === familyName) return
+  // A project tree keeps the name its owner gave it ("Gandhi family"); only
+  // personal/community families are auto-named after their head.
+  const name = current?.kind === 'project' ? current.name : familyName
+  if (current && current.head_person_id === head.id && current.name === name) return
 
   // System-driven recompute — no human actor.
   await withOperation(
     { action: 'family.update_head', actorId: null, familyId },
     op => captureAndUpdate(op, 'family',
       { sql: 'id = $1', params: [familyId] },
-      { sql: 'head_person_id = $1, name = $2, updated_at = NOW()', params: [head.id, familyName] },
+      { sql: 'head_person_id = $1, name = $2, updated_at = NOW()', params: [head.id, name] },
     ),
   )
 }

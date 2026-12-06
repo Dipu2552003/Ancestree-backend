@@ -1,7 +1,7 @@
 import { Router, Request, Response } from 'express'
 import { requireAuth } from '../middleware/auth'
 import { asyncHandler } from '../middleware/asyncHandler'
-import { fetchFamilyGraph, fetchPublicFamilyGraph } from '../services/graph.service'
+import { fetchFamilyGraph, fetchPublicFamilyGraph, fetchPublicFamilyGraphByFamily } from '../services/graph.service'
 import { query } from '../utils/db'
 
 const router = Router()
@@ -11,8 +11,12 @@ const router = Router()
 // tree; private/community trees are rejected inside the service.
 router.get('/public', asyncHandler(async (req: Request, res: Response) => {
   const perspective = typeof req.query.perspective === 'string' ? req.query.perspective : ''
+  const family      = typeof req.query.family === 'string' ? req.query.family : ''
+  // ?family=<id> opens a whole public tree at its root (landing family search);
+  // ?perspective=<personId> opens it from one person.
+  if (family) { res.json(await fetchPublicFamilyGraphByFamily(family)); return }
   if (!perspective) {
-    res.status(400).json({ error: 'perspective is required' })
+    res.status(400).json({ error: 'perspective or family is required' })
     return
   }
   const graph = await fetchPublicFamilyGraph(perspective)
@@ -40,6 +44,27 @@ router.get('/', asyncHandler(async (req: Request, res: Response) => {
   // When perspective points to a person in a different family,
   // fetch that family's graph instead of the user's own family.
   let graphFamilyId = userFamilyId
+
+  // ?family=<id>: open a public project tree (or any tree you're a member of)
+  // as a whole, at its root. Used by the "My trees" switcher. Community and
+  // private trees you're not in are refused, exactly as with ?perspective.
+  const familyParam = typeof req.query.family === 'string' ? req.query.family : ''
+  if (familyParam && familyParam !== userFamilyId) {
+    const { rows: [fam] } = await query<{ kind: string }>(
+      `SELECT f.kind FROM families f
+       WHERE  f.id = $1 AND f.deleted_at IS NULL
+         AND  (f.kind = 'project'
+               OR EXISTS (SELECT 1 FROM family_members m WHERE m.family_id = f.id AND m.user_id = $2))`,
+      [familyParam, req.user.userId],
+    )
+    if (!fam) { res.status(403).json({ error: 'You can’t open this family tree' }); return }
+    const graph = await fetchFamilyGraph(
+      familyParam, req.user.userId, userFamilyId, perspective, ancestorDepth, descendantDepth,
+    )
+    res.json(graph)
+    return
+  }
+
   if (perspective) {
     const { rows } = await query<{ primary_family_id: string }>(
       `SELECT primary_family_id FROM persons WHERE id = $1 AND deleted_at IS NULL`,

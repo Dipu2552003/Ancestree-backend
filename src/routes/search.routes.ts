@@ -2,6 +2,7 @@ import { Router, Request, Response } from 'express'
 import { requireAuth } from '../middleware/auth'
 import { asyncHandler } from '../middleware/asyncHandler'
 import { searchPersons, searchPublicPersons } from '../services/search.service'
+import { searchPublicFamilies } from '../services/projects.service'
 
 const router = Router()
 
@@ -12,6 +13,12 @@ router.get('/public', asyncHandler(async (req: Request, res: Response) => {
   const q = typeof req.query.q === 'string' ? req.query.q : ''
   const results = await searchPublicPersons(q)
   res.json(results)
+}))
+
+// Public, unauthenticated — landing-page FAMILY search (public, non-community trees).
+router.get('/families', asyncHandler(async (req: Request, res: Response) => {
+  const q = typeof req.query.q === 'string' ? req.query.q : ''
+  res.json(await searchPublicFamilies(q))
 }))
 
 router.use(requireAuth)

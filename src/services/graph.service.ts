@@ -61,6 +61,7 @@ interface DBPerson {
   photo_url: string | null; photo_thumbnail_url: string | null; node_state: string; claimed_by: string | null
   created_by: string; visibility: string; person_code: string; primary_family_id: string
   family_head_id: string | null
+  same_as_id: string | null
 }
 
 interface DBRelationship {
@@ -221,7 +222,7 @@ export async function fetchFamilyGraph(
   // so the returned node_state / canInvite reflect the reverted 'proxy' status.
   await expireStaleInvites(familyId)
 
-  const [{ rows: persons }, { rows: rels }, { rows: [membership] }, { rows: [communityMember] }] = await Promise.all([
+  const [{ rows: persons }, { rows: rels }, { rows: [membership] }, { rows: [communityMember] }, { rows: [familyRow] }] = await Promise.all([
     query<DBPerson>(
       // Fetch this family's own persons PLUS any cross-family persons that are
       // directly referenced by this family's relationship rows.  This makes
@@ -237,7 +238,7 @@ export async function fetchFamilyGraph(
               p.current_address, p.current_city, p.current_district, p.current_state, p.current_country, p.current_pincode,
               p.native_village, p.native_tehsil, p.native_district, p.native_state, p.native_country,
               p.occupation, p.occupation_detail, p.education, p.bio,
-              p.photo_url, p.photo_thumbnail_url
+              p.photo_url, p.photo_thumbnail_url, p.same_as_id
        FROM persons p
        WHERE p.deleted_at IS NULL
          AND (
@@ -273,18 +274,34 @@ export async function fetchFamilyGraph(
        WHERE  f.id = $1`,
       [familyId, userId]
     ),
+    query<{ kind: string; head_person_id: string | null }>(
+      `SELECT kind, head_person_id FROM families WHERE id = $1`,
+      [familyId]
+    ),
   ])
+  const familyKind = familyRow?.kind ?? 'personal'
 
   const isAdmin = membership?.role === 'admin'
   // ponytail: single bool for the graph's community; a stray merged node from
   // another community could show Edit, but the write is still 403'd server-side.
   const isCommunityAdmin = (communityMember?.level ?? -1) >= LEVEL.ADMIN
+  // Public project tree: owner/maintainers/contributors edit its own nodes
+  // (writes are authorised by actAsFamily via X-Act-Family = this family).
+  const isProjectEditor = familyKind === 'project'
+    && (membership?.role === 'admin' || membership?.role === 'member')
+  // May the viewer write to a node whose primary family is `fid`?
+  const writable = (fid: string) =>
+    fid === userFamilyId || isCommunityAdmin || (isProjectEditor && fid === familyId)
 
   let selfId: string | undefined
   if (perspectivePersonId && persons.some(p => p.id === perspectivePersonId)) {
     selfId = perspectivePersonId
   } else {
-    selfId = persons.find(p => p.claimed_by === userId)?.id ?? persons[0]?.id
+    // A project tree has no "you" — open it at its root (head) person.
+    const projectRoot = familyKind === 'project' && persons.some(p => p.id === familyRow?.head_person_id)
+      ? familyRow?.head_person_id ?? undefined
+      : undefined
+    selfId = persons.find(p => p.claimed_by === userId)?.id ?? projectRoot ?? persons[0]?.id
   }
 
   if (!selfId) {
@@ -340,16 +357,16 @@ export async function fetchFamilyGraph(
       // community's nodes as a member of the node's own family would. A node
       // another real user has CLAIMED stays private to them (canEditProfile
       // false) — only unclaimed/proxy nodes are admin-editable.
-      canEdit:            p.primary_family_id === userFamilyId || isCommunityAdmin,
-      canEditProfile:     (p.primary_family_id === userFamilyId || isCommunityAdmin) && (p.node_state === 'claimed' ? p.claimed_by === userId : true),
+      canEdit:            writable(p.primary_family_id),
+      canEditProfile:     writable(p.primary_family_id) && (p.node_state === 'claimed' ? p.claimed_by === userId : true),
       // Claimed nodes belong to a real user — no one can hard-delete them,
       // only disconnect (remove relationships). Proxy/invited nodes can be
       // deleted freely by any family member, except the viewer's own node.
-      canDelete:          p.primary_family_id === userFamilyId && p.node_state !== 'claimed',
+      canDelete:          (p.primary_family_id === userFamilyId || (isProjectEditor && p.primary_family_id === familyId)) && p.node_state !== 'claimed',
       // Community owner/admins can invite proxy nodes in ANY cluster of their
       // community (actAsFamily authorises the backend write cross-cluster), same
       // as canEdit above — so the invite card shows on other clusters' nodes too.
-      canInvite:          (p.primary_family_id === userFamilyId || isCommunityAdmin) && (p.node_state === 'proxy' || p.node_state === 'invited') && p.is_alive,
+      canInvite:          writable(p.primary_family_id) && (p.node_state === 'proxy' || p.node_state === 'invited') && p.is_alive,
       firstName:          p.first_name,
       middleName:         p.middle_name,
       lastName:           p.last_name,
@@ -380,6 +397,8 @@ export async function fetchFamilyGraph(
       education:          p.education,
       bio:                p.bio,
       photoThumbnailUrl:  p.photo_thumbnail_url,
+      // Time-loop split: this record is the same person as sameAsId (3D fuses them).
+      sameAsId:           p.same_as_id,
     },
   }))
 
@@ -423,6 +442,9 @@ export async function fetchFamilyGraph(
       // The family this graph belongs to — the client echoes it back as
       // X-Act-Family on writes so a community admin can edit another cluster.
       familyId,
+      // 'project' = a public contributed tree (no "you"); 'personal' otherwise.
+      familyKind,
+      canContribute:           isProjectEditor,
       perspectivePersonId:     selfId,
       effectiveAncestorDepth:   ancestorClamp,
       effectiveDescendantDepth: descendantClamp,
@@ -463,13 +485,32 @@ export async function fetchPublicFamilyGraph(perspectivePersonId: string) {
   const graph = await fetchFamilyGraph(
     person.primary_family_id, NIL_UUID, NIL_UUID, perspectivePersonId, 100, 100,
   )
+  logger.debug({ perspectivePersonId, nodes: graph.nodes.length }, 'public graph fetched')
+  return redactForPublic(graph)
+}
 
+/**
+ * Public, read-only view of a whole PUBLIC tree by family — the landing page's
+ * family search opens a tree here without picking a person first. Opens at the
+ * tree's head (root) person.
+ */
+export async function fetchPublicFamilyGraphByFamily(familyId: string) {
+  const { rows: [fam] } = await query<{ head_person_id: string | null }>(
+    `SELECT head_person_id FROM families
+     WHERE  id = $1 AND deleted_at IS NULL AND visibility = 'public' AND community_id IS NULL`,
+    [familyId],
+  )
+  if (!fam) throw notFound('This family tree is not public')
+  const graph = await fetchFamilyGraph(familyId, NIL_UUID, NIL_UUID, fam.head_person_id ?? undefined, 100, 100)
+  return redactForPublic(graph)
+}
+
+// Contact details and precise dates never leave the server for guests.
+function redactForPublic<G extends { nodes: { data: unknown }[] }>(graph: G): G {
   const nodes = graph.nodes.map(n => {
     const data = { ...(n.data as Record<string, unknown>) }
     for (const f of PUBLIC_REDACTED_FIELDS) data[f] = null
     return { ...n, data }
   })
-
-  logger.debug({ perspectivePersonId, nodes: nodes.length }, 'public graph fetched')
   return { ...graph, nodes }
 }
